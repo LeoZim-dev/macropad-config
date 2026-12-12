@@ -465,6 +465,22 @@
     <script>
         let port = null;
         let writer = null;
+        let synced = false;
+        let streamReader = null;
+        let pipePromise = null;
+        let askTimer = null;
+
+        // Libère le port USB quand on ferme ou recharge l'onglet
+        window.addEventListener('pagehide', async () => {
+            clearTimeout(askTimer);
+            const p = port, w = writer, r = streamReader, pp = pipePromise;
+            port = null; writer = null; streamReader = null; pipePromise = null;
+            if (!p) return;
+            try { if (r) await r.cancel(); } catch (e) {}
+            try { if (pp) await pp; } catch (e) {}
+            try { if (w) w.releaseLock(); } catch (e) {}
+            await p.close().catch(() => {});
+        });
 
         // Génération dynamique des 8 cases
         const container = document.getElementById('keysContainer');
@@ -486,26 +502,50 @@
                 return;
             }
 
+            // Déjà connecté : on relance simplement la lecture au lieu de rouvrir le port
+            const alreadyOpen = !!(port && writer);
+
             try {
-                port = await navigator.serial.requestPort();
-                await port.open({ baudRate: 115200 });
-                writer = port.writable.getWriter();
+                if (!alreadyOpen) {
+                    const newPort = await navigator.serial.requestPort();
+                    await newPort.open({ baudRate: 115200 });
+                    port = newPort;
+                    writer = port.writable.getWriter();
+                }
 
                 statusEl.innerText = "🟢 Connecté ! Lecture de l'ESP32...";
                 statusEl.style.color = "#00e676";
                 statusEl.style.background = "rgba(0, 230, 118, 0.1)";
                 statusEl.style.borderColor = "rgba(0, 230, 118, 0.2)";
 
-                readSerialLoop();
+                synced = false;
+                clearTimeout(askTimer);
+                if (!alreadyOpen) readSerialLoop();
 
-                setTimeout(() => {
-                    const encoder = new TextEncoder();
-                    writer.write(encoder.encode("GET_ALL\n"));
-                }, 500);
+                // L'ESP32 redémarre souvent à l'ouverture du port (circuit d'auto-reset) :
+                // on renvoie GET_ALL toutes les secondes jusqu'à recevoir une réponse.
+                const encoder = new TextEncoder();
+                let tries = 0;
+                const askAll = async () => {
+                    if (synced || !writer) return;
+                    if (tries >= 10) {
+                        statusEl.innerText = "🟠 Port ouvert mais l'ESP32 ne répond pas (mauvais port, firmware non flashé ou débit ≠ 115200)";
+                        statusEl.style.color = "#ffab40";
+                        return;
+                    }
+                    tries++;
+                    try { await writer.write(encoder.encode("GET_ALL\n")); } catch (e) { console.error(e); }
+                    askTimer = setTimeout(askAll, 1000);
+                };
+                askTimer = setTimeout(askAll, alreadyOpen ? 0 : 800);
 
             } catch (err) {
                 console.error(err);
-                statusEl.innerText = "🔴 Erreur USB : " + err.message;
+                let msg = err.message;
+                if (err.name === "NotFoundError") msg = "aucun port choisi";
+                else if (err.name === "InvalidStateError" || /Failed to open/i.test(err.message))
+                    msg = "port déjà utilisé (autre onglet du panneau, moniteur série PlatformIO/Arduino ouvert ?)";
+                statusEl.innerText = "🔴 Erreur USB : " + msg;
                 statusEl.style.color = "#ff5252";
                 statusEl.style.background = "rgba(255, 82, 82, 0.1)";
                 statusEl.style.borderColor = "rgba(255, 82, 82, 0.2)";
@@ -515,11 +555,12 @@
         // Lecture de la réponse de l'ESP32
         async function readSerialLoop() {
             const textDecoder = new TextDecoderStream();
-            port.readable.pipeTo(textDecoder.writable);
-            const streamReader = textDecoder.readable.getReader();
+            pipePromise = port.readable.pipeTo(textDecoder.writable).catch(() => {});
+            streamReader = textDecoder.readable.getReader();
 
             let buffer = "";
             while (true) {
+                if (!streamReader) break;
                 const { value, done } = await streamReader.read();
                 if (done) break;
                 if (value) {
@@ -540,7 +581,10 @@
                                     localStorage.setItem(`macro_key_${idx}`, val);
                                 }
                             }
-                            document.getElementById('status').innerText = "🟢 Synchronisé avec l'ESP32 !";
+                            synced = true;
+                            const st = document.getElementById('status');
+                            st.innerText = "🟢 Synchronisé avec l'ESP32 !";
+                            st.style.color = "#00e676";
                         }
                     }
                 }
